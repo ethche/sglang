@@ -29,6 +29,7 @@ from sglang.srt.managers.req_types import MultimodalDataItem, MultimodalInputs
 from sglang.srt.model_executor.forward_batch_info import ForwardBatch
 from sglang.srt.model_loader.weight_utils import default_weight_loader
 from sglang.srt.models import inkling2_hip
+from sglang.srt.models.inkling_common import inkling2_helion
 from sglang.srt.models.inkling_common.inkling2_attn import (
     QKVR_PROJECTION_NAMES,
     QKVR_SHARD_GATE,
@@ -293,17 +294,47 @@ class Inkling2DecoderLayer(nn.Module):
             self._forward(state, positions, forward_batch, pass_idx, messages)
 
     def _forward(self, state, positions, forward_batch, pass_idx, messages):
-        fused_norms = self.fused_norms and messages is None
-        if fused_norms:
-            attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
-        else:
-            attn_input, mlp_msg = self._attention_input_sm120(state, messages)
-        if attn_input is None:
-            attn_input = self._attention_input(
-                state.attention_input(self.layer_id), messages
+        block = inkling2_helion.attn_block_applies(self, state, forward_batch, messages)
+        if block:  # input glue + attention sublayer + MLP input glue in one launch
+            attention, mlp_input = inkling2_helion.attn_block(
+                self, state, forward_batch, pass_idx, messages
             )
-        attention = self.attn(attn_input, positions, forward_batch, pass_idx=pass_idx)
-        attention = self.attn_sconv(attention, positions, forward_batch)
+        else:
+            fused_norms = self.fused_norms and messages is None
+            if fused_norms:
+                attn_input, mlp_msg = inkling2_hip.attention_input(self, state), None
+            else:
+                attn_input, mlp_msg = self._attention_input_sm120(state, messages)
+            if (
+                attn_input is None
+                and state.blocks
+                and inkling2_helion.glue_applies(state.partial, forward_batch)
+            ):
+                attn_input = inkling2_helion.attention_input(
+                    self,
+                    state,
+                    messages,
+                    out=inkling2_helion.attn_layer_buffer(
+                        self, state.partial.shape[1], state.partial.device
+                    )
+                    if inkling2_helion.attn_layer_applies(self, forward_batch)
+                    else None,
+                )
+                if attn_input.dim() == 3:
+                    attn_input = AttentionSources(*attn_input.unbind(0))
+            if attn_input is None:
+                attn_input = self._attention_input(
+                    state.attention_input(self.layer_id), messages
+                )
+            if inkling2_helion.attn_layer_applies(self, forward_batch):
+                attention = inkling2_helion.attn_layer(
+                    self, attn_input, forward_batch, pass_idx
+                )
+            else:
+                attention = self.attn(
+                    attn_input, positions, forward_batch, pass_idx=pass_idx
+                )
+                attention = self.attn_sconv(attention, positions, forward_batch)
         routed = self.routed_epilogue and (
             forward_batch.forward_mode.is_decode()
             or (
@@ -318,12 +349,16 @@ class Inkling2DecoderLayer(nn.Module):
             if forward_batch.forward_mode.is_target_verify() or messages is not None
             else self.mlp.local_input_rows(tokens, combine=not routed)
         )
-        if fused_norms:
+        if block:
+            pass
+        elif fused_norms:
             mlp_input = inkling2_hip.mlp_input(self, state, attention)
         elif rows is None:
             mlp_input = self._mlp_input_sm120(state, attention, messages, mlp_msg)
         else:
             mlp_input = None
+        if mlp_input is None and inkling2_helion.glue_applies(attention, forward_batch):
+            mlp_input = inkling2_helion.mlp_input(self, state, attention, messages)
         if mlp_input is None:
             mlp_input = state.mlp_input(self.layer_id, attention, rows)
             if messages is not None:
@@ -334,6 +369,22 @@ class Inkling2DecoderLayer(nn.Module):
                     "mlp",
                 )[0]
             mlp_input = self.mlp_norm(mlp_input)
+        if routed and inkling2_helion.layer_applies(self.mlp, mlp_input, forward_batch):
+            state.finalize_layer_with(
+                self.layer_id,
+                lambda partial: inkling2_helion.moe_layer(
+                    self.mlp,
+                    self.mlp_sconv,
+                    mlp_input,
+                    attention,
+                    partial,
+                    forward_batch,
+                    inkling2_helion.tail_args(self, state)
+                    if hasattr(self, "_helion_final_norm")
+                    else None,
+                ),
+            )
+            return
         mlp = self.mlp(
             mlp_input,
             forward_batch,
@@ -473,6 +524,9 @@ class Inkling2CausalLLM(nn.Module):
             config.hidden_size,
             prefix=add_prefix("lm_head", prefix),
         )
+        # The Helion verify MoE kernel of the last layer folds in the output tail (compute_output + this norm); a tuple
+        # so the norm is no submodule of the layer.
+        self.layers[-1]._helion_final_norm = (self.norm,)
         self.logits_processor = Inkling2LogitsProcessor(
             config,
             quant_config.unembed_output_dtype
@@ -534,6 +588,10 @@ class Inkling2CausalLLM(nn.Module):
                     self.norm.weight,
                     norm_eps=self.norm.eps,
                 )[0]
+        if (
+            hidden is None
+        ):  # the last layer's MoE kernel may have computed it (its output tail)
+            hidden = inkling2_helion.take_final_hidden()
         if hidden is None:
             hidden = self.norm(state.compute_output())
         if captures is not None:

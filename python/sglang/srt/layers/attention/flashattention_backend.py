@@ -2170,7 +2170,20 @@ class FlashAttentionBackend(AttentionBackend):
                 assert forward_batch.forward_mode.is_target_verify()
                 assert not (use_local_attn or use_cascade_attn or return_lse)
                 from sglang.kernels.ops.attention.inkling2_attn import rel_bias_partials
+                from sglang.srt.models.inkling_common import inkling2_helion
 
+                if inkling2_helion.attn_applies(q, forward_batch):
+                    return inkling2_helion.attn_core(
+                        q.view(-1, layer.tp_q_head_num, layer.head_dim),
+                        key_cache,
+                        value_cache,
+                        page_table,
+                        cache_seqlens,
+                        rel_bias,
+                        layer.scaling,
+                        window_size[0] if window_size[0] >= 0 else None,
+                        rel_bias_decode_epilogue,
+                    )
                 result = rel_bias_decode_epilogue(
                     *rel_bias_partials(
                         q.view(-1, layer.tp_q_head_num, layer.head_dim),
